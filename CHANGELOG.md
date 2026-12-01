@@ -1,5 +1,32 @@
 # Changelog
 
+## 3.2.2
+
+**The braille context window never worked.** 3.1.0 added "decide a short
+braille line by the sentences around it", and the one line of it that talks to
+AT-SPI called `AXText.get_text` -- a method that has never existed. The real
+name is `AXText.get_all_text`.
+
+The call sat inside a `try/except` that logged the `AttributeError` and carried
+on, so the feature was simply absent: every short line fell back to being
+judged alone, exactly as before the release, with no symptom to notice.
+
+Two things let it ship. The suite covered that code path by **stubbing
+`_line_in_context`**, the very function containing the bad call, so the only
+unstubbed line was never executed. And the Mantis was asleep when the release
+was verified, so the braille path could not be exercised by hand either.
+
+`tests-orca-api.py` is the guard against the next one: it asserts that every
+Orca attribute this add-on names actually exists, including a regex row that
+extracts every `AXText.<name>` from the source and checks it against the real
+class. It must be run after every Orca upgrade, because these names move --
+this is the same Orca release that moved the braille `KEY_*` constants into a
+new module and replaced `help_ng/` with `help/`.
+
+A defensive `except` around a call is what turns a wrong method name into a
+silent missing feature rather than a crash. Worth remembering before adding
+one.
+
 ## 3.2.1
 
 Making the seam between two voices as short as it can be, which turns out to

@@ -959,7 +959,7 @@ def _line_in_context(line: str):
             return _context_cache[0], _context_cache[2]
         if AXText.get_character_count(obj) > _CONTEXT_MAX_CHARACTERS:
             return None
-        whole = AXText.get_text(obj)
+        whole = AXText.get_all_text(obj)
         if not whole or len(whole) <= len(line):
             return None
         caret = AXText.get_caret_offset(obj) or 0

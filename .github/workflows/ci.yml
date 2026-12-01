@@ -26,11 +26,11 @@ jobs:
       - name: install ruff
         run: python -m pip install --upgrade pip ruff
       - name: compile every .py (catches typos and broken syntax)
-        run: python -m compileall -q polyglot tools tests-language-matrix.py tests-mixed-braille.py tests-context-window.py tests-brltty-worker.py
+        run: python -m compileall -q polyglot tools tests-language-matrix.py tests-mixed-braille.py tests-context-window.py tests-orca-api.py tests-brltty-worker.py
       - name: ruff check
         # Not --fail-on-warnings: ruff is advisory for us. We just want to
         # see the output.
-        run: ruff check polyglot tools tests-language-matrix.py tests-mixed-braille.py tests-context-window.py tests-brltty-worker.py || true
+        run: ruff check polyglot tools tests-language-matrix.py tests-mixed-braille.py tests-context-window.py tests-orca-api.py tests-brltty-worker.py || true
 
   import-check:
     name: import against Orca master
@@ -142,7 +142,7 @@ jobs:
         # derived -- exactly the kind that drifts unnoticed.
         run: |
           export PYTHONPATH="$PWD:$PYTHONPATH"
-          python3 tests-context-window.py
+          python3 tests-context-window.py tests-orca-api.py
 
       - name: signature compatibility check against patched Orca methods
         # The specific bug that burned us: Polyglot patches
