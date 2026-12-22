@@ -3735,31 +3735,66 @@ def _install_module_routing():
             + ", ".join(sorted(plan_obj.missing))
         )
 
+    # What to put back when Polyglot is disabled. Orca answers "default"
+    # here, which is not a module Speech Dispatcher will load -- restoring
+    # it would send SET OUTPUT_MODULE default and leave the reader on
+    # whatever that resolves to, or nothing. The engine the per-language
+    # modules were made from is the honest answer, and it is a real module.
     try:
-        original_module = server.get_output_module()
+        original_module = str(server.get_output_module() or "")
     except Exception:  # pylint: disable=broad-exception-caught
         original_module = ""
+    if original_module not in plan_obj.available:
+        _debug(f"_install_module_routing: Orca's module {original_module!r} is "
+               f"not loadable; will restore {plan_obj.base!r} instead")
+        original_module = plan_obj.base
 
     _router = speech_modules.Router(plan_obj.present, original_module)
+
+    def _route(family):
+        """Switch the output module for this family, if it needs switching.
+
+        Guarded completely: this sits on the path of every line Orca reads,
+        so a fault here would be silence rather than a wrong voice.
+        """
+        try:
+            if _router is None or not family:
+                return
+            from orca.speechserver import VoiceFamily
+
+            lang = family.get(VoiceFamily.LANG, "") or ""
+            dialect = family.get(VoiceFamily.DIALECT, "") or ""
+            code = f"{lang}-{dialect}" if (lang and dialect) else (lang or dialect)
+            target = _router.needs_switch(code)
+            if target is not None:
+                server.set_output_module(target)
+                _router.note_switched(target)
+                _debug(f"routed {code!r} to output module {target}")
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            _debug(f"_route: routing failed ({error})")
+
+    # ``_set_family`` is the one that matters, and patching only the public
+    # ``set_voice_family`` was the mistake that made the first attempt do
+    # nothing visible: the per-utterance path is
+    # ``_speak`` -> ``_apply_acss`` -> ``_apply_voice_to_backend`` ->
+    # ``_set_family``, and that is where ``set_synthesis_voice`` is sent and
+    # the engine reload is paid. ``set_voice_family`` is the public entry
+    # point used by preferences and is patched too, so a voice chosen there
+    # also lands on the right module. This module's own docstring for
+    # ``_fallback_voice_family`` already said ``_set_family`` was the sender;
+    # it should have been read more carefully the first time.
+    original_set_family = server._set_family
+
+    def _patched_set_family(acss_family):
+        _route(acss_family)
+        return original_set_family(acss_family)
+
+    _patch(server, "_set_family", _patched_set_family)
+
     original_set_voice_family = server.set_voice_family
 
     def _patched_set_voice_family(family):
-        # Guard everything: this sits on the path of every line Orca reads,
-        # so a fault here is silence, not a wrong voice.
-        try:
-            if _router is not None and family:
-                from orca.speechserver import VoiceFamily
-
-                lang = family.get(VoiceFamily.LANG, "") or ""
-                dialect = family.get(VoiceFamily.DIALECT, "") or ""
-                code = f"{lang}-{dialect}" if (lang and dialect) else (lang or dialect)
-                target = _router.needs_switch(code)
-                if target is not None:
-                    server.set_output_module(target)
-                    _router.note_switched(target)
-                    _debug(f"routed {code!r} to output module {target}")
-        except Exception as error:  # pylint: disable=broad-exception-caught
-            _debug(f"_patched_set_voice_family: routing failed ({error})")
+        _route(family)
         return original_set_voice_family(family)
 
     _patch(server, "set_voice_family", _patched_set_voice_family)
@@ -3767,6 +3802,8 @@ def _install_module_routing():
         f"Polyglot: routing languages by output module "
         f"({len(plan_obj.present)} of {len(plan_obj.languages)} languages)"
     )
+    _debug(f"routing installed: mapping={plan_obj.present} "
+           f"original_module={original_module!r}")
     return True
 
 

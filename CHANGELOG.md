@@ -1,5 +1,42 @@
 # Changelog
 
+## 3.3.3
+
+**Routing by output module now actually works.** 3.3.0 through 3.3.2 wrote a
+correct `speechd.conf`, reported success, and changed nothing audible. Three
+separate faults, confirmed by running Orca with the debug log on rather than by
+reasoning about it:
+
+1. **The restart button could never have worked.** It ran
+   `pkill -x speech-dispatcher`. A process's `comm` is truncated to 15
+   characters and that name is 17, so `-x` matched nothing, pkill exited 1, and
+   `check=False` swallowed it. Orca then reconnected to the same Speech
+   Dispatcher that had never reread the file. It now stops it by pid file, and
+   afterwards *verifies* which modules loaded instead of announcing success.
+
+2. **The wrong method was patched, which is why there was no speed change.**
+   The public `set_voice_family` is only the preferences entry point. The
+   per-utterance path is `_speak` -> `_apply_acss` ->
+   `_apply_voice_to_backend` -> `_set_family`, and that is where
+   `set_synthesis_voice` is sent and the engine reload is paid. Both are patched
+   now. This module's own docstring for `_fallback_voice_family` already said
+   `_set_family` was the sender.
+
+3. **Orca reports its output module as `default`**, which is not a module Speech
+   Dispatcher will load. Restoring it on disable would have left the reader on
+   whatever that resolves to, so the engine the per-language modules were made
+   from is restored instead.
+
+Confirmed working on a three-language setup: 47 routings in the first twenty
+seconds of reading mixed German and English, flipping between `voxin-de` and
+`voxin-en`, with the switch no longer audible as a pause.
+
+New rows for the two mistakes that a test could have caught: `tests-orca-api.py`
+now asserts `_set_family` exists, because routing hangs off a private method and
+patching the public one looked right and did nothing; and
+`tests-speech-modules.py` fails any `pkill -x` on a name longer than `comm` can
+hold.
+
 ## 3.3.2
 
 **"Could not find a configuration file for default to copy."** Orca reports its

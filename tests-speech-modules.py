@@ -386,6 +386,43 @@ with tempfile.TemporaryDirectory() as tmp:
           "Nothing was changed" in missing_tmpl.describe()[0], True)
 
 
+# --- stopping Speech Dispatcher -----------------------------------------
+# The bug that made two releases look like they worked: the restart button
+# ran `pkill -x speech-dispatcher`, which can never match. A process's comm
+# is truncated to 15 characters and the name is 17, so pkill exited 1 having
+# done nothing, check=False swallowed it, and Orca then reconnected to the
+# very process that had never reread speechd.conf.
+
+check("the pid file is under the runtime directory",
+      sm.pid_file().endswith("speech-dispatcher/pid/speech-dispatcher.pid"), True)
+
+def process_name_matches_in(*paths):
+    """Any `pkill -x`/`pgrep -x` on a name too long for comm to hold."""
+    import re
+
+    bad = []
+    for path in paths:
+        text = open(path, encoding="utf-8").read()
+        for match in re.finditer(r"['\"](?:pkill|pgrep)['\"]((?:\s*,\s*['\"][^'\"]*['\"])+)",
+                                 text):
+            args = re.findall(r"['\"]([^'\"]*)['\"]", match.group(1))
+            if "-x" not in args:
+                continue
+            for arg in args:
+                if not arg.startswith("-") and len(arg) > 15:
+                    bad.append(f"{os.path.basename(path)}: pkill -x {arg}")
+    return bad
+
+
+check("no pkill -x on a name longer than comm can hold",
+      process_name_matches_in("polyglot/speech_modules.py",
+                             "polyglot/config_ui.py",
+                             "polyglot/speech_interceptor.py"), [])
+
+check("stopping matches the full command line, not the truncated name",
+      "bin/speech-dispatcher" in open(
+          "polyglot/speech_modules.py", encoding="utf-8").read(), True)
+
 # --- the sentinel list must not drift from the interceptor's --------------
 # Both lists exist because neither module may import the other at this
 # point; a test is what keeps them equal.

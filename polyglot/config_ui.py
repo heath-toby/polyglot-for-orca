@@ -1891,44 +1891,67 @@ class OutputModulesDialog(Gtk.Dialog):
         self._status.set_text("\n".join(lines))
 
     def _restart(self):
-        """Restart Speech Dispatcher and reconnect Orca's client.
+        """Stop Speech Dispatcher and reconnect Orca, then say what happened.
 
-        Orca's own ``reset`` closes the client and re-initialises it, which
-        autospawns a fresh Speech Dispatcher reading the new configuration.
-        Killing it first is what makes the respawn pick up the new file.
+        Stopping is the whole point: Speech Dispatcher reads speechd.conf
+        once, at start-up, and restarting *Orca* does not restart it --
+        Orca reconnects to the same long-lived process. The first version
+        of this used ``pkill -x speech-dispatcher``, which can never match
+        (a process's comm is truncated to 15 characters and the name is 17),
+        so it reported success having done nothing at all.
+
+        Which is why this verifies rather than announces: it asks Speech
+        Dispatcher afterwards whether the new modules are actually there,
+        and says so either way.
         """
-        import subprocess
+        from . import speech_interceptor, speech_modules
 
-        from . import speech_interceptor
-
-        try:
-            subprocess.run(["pkill", "-u", str(os.getuid()),
-                            "-x", "speech-dispatcher"],
-                           check=False, timeout=10)
-        except Exception as error:  # pylint: disable=broad-exception-caught
+        stopped, detail = speech_modules.stop_speech_dispatcher()
+        if not stopped:
             self._status.set_text(
-                f"Could not stop Speech Dispatcher: {error}\n"
-                "Restart Orca instead: systemctl --user restart orca")
+                f"{detail}\n\nSpeech Dispatcher could not be stopped, so the "
+                "new modules are not loaded yet. Restarting Orca will do it: "
+                "systemctl --user restart orca")
             return
 
         server = speech_interceptor._speech_server()
-        if server is None:
+        if server is not None:
+            try:
+                server.reset()
+            except Exception as error:  # pylint: disable=broad-exception-caught
+                self._status.set_text(
+                    f"{detail}\nReconnecting Orca failed: {error}\n"
+                    "Restart Orca: systemctl --user restart orca")
+                return
+
+        # Verify, do not assume. This is the step whose absence cost two
+        # rounds of "it says it worked but nothing changed".
+        available, _current = speech_modules.query_modules()
+        if not available:
             self._status.set_text(
-                "Speech Dispatcher was stopped, but Orca's speech server "
-                "could not be reached to reconnect. Restart Orca: "
-                "systemctl --user restart orca")
-            return
-        try:
-            server.reset()
-        except Exception as error:  # pylint: disable=broad-exception-caught
-            self._status.set_text(
-                f"Reconnecting failed: {error}\n"
-                "Restart Orca: systemctl --user restart orca")
+                f"{detail}\n\nSpeech Dispatcher has not come back up yet. "
+                "Give it a moment and press Apply again to re-check, or "
+                "restart Orca: systemctl --user restart orca")
             return
 
+        expected = set(self._plan.present) | set(self._plan.missing) if self._plan else set()
+        wanted = {speech_modules.module_name(self._plan.base, lang)
+                  for lang in expected} if self._plan else set()
+        arrived = sorted(wanted & set(available))
+        absent = sorted(wanted - set(available))
+
+        lines = [detail, "",
+                 "Speech Dispatcher now offers: " + ", ".join(available)]
+        if arrived:
+            lines.append(f"Per-language modules loaded: {', '.join(arrived)}")
+        if absent:
+            lines += ["",
+                      "These did not load: " + ", ".join(absent)
+                      + ". Check that their settings files exist in "
+                      + os.path.join(speech_modules.CONFIG_DIR,
+                                     speech_modules.MODULES_SUBDIR) + "."]
+        else:
+            lines += ["", "All of them loaded. Restart Orca, or reload "
+                          "Polyglot, to start routing languages through them."]
         self._restart_button.set_sensitive(False)
-        self._refresh()
-        self._status.set_text(
-            self._status.get_text()
-            + "\n\nSpeech Dispatcher restarted and Orca reconnected. "
-              "Reload Polyglot, or restart Orca, to start using the modules.")
+        self._status.set_text("\n".join(lines))

@@ -594,6 +594,69 @@ def apply_configuration(
     return result
 
 
+def pid_file() -> str:
+    """Where Speech Dispatcher writes its pid."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return os.path.join(runtime, "speech-dispatcher", "pid",
+                        "speech-dispatcher.pid")
+
+
+def stop_speech_dispatcher(timeout: float = 5.0):
+    """Stop Speech Dispatcher so it will reread speechd.conf. (ok, detail).
+
+    **Not** ``pkill -x speech-dispatcher``. A process's ``comm`` is
+    truncated to 15 characters, and "speech-dispatcher" is 17, so ``-x``
+    can never match it: pkill exits 1 having done nothing and says so only
+    on stderr. That is precisely what went wrong -- the dialog reported the
+    configuration written, the restart button reported no error, and Orca
+    reconnected to the same long-lived process, which had never reread the
+    file. Nothing changed, and nothing said so.
+
+    The pid file is the reliable handle. ``pkill -f``, matching the whole
+    command line, is the fallback for a Speech Dispatcher started in a way
+    that leaves no pid file.
+    """
+    import signal
+    import subprocess
+    import time
+
+    path = pid_file()
+    pid = None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            pid = int(handle.read().strip())
+    except (OSError, ValueError):
+        pid = None
+
+    if pid is not None:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return True, "Speech Dispatcher was not running."
+        except PermissionError:
+            return False, f"Not allowed to stop process {pid}."
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return True, f"Stopped Speech Dispatcher (pid {pid})."
+            time.sleep(0.1)
+        return False, f"Process {pid} did not stop within {timeout:g} seconds."
+
+    # No pid file: match the full command line, never the truncated name.
+    try:
+        completed = subprocess.run(
+            ["pkill", "-u", str(os.getuid()), "-f", "bin/speech-dispatcher"],
+            check=False, timeout=10)
+    except Exception as error:  # pylint: disable=broad-exception-caught
+        return False, f"Could not stop Speech Dispatcher: {error}"
+    if completed.returncode == 0:
+        time.sleep(0.5)
+        return True, "Stopped Speech Dispatcher."
+    return True, "Speech Dispatcher did not appear to be running."
+
+
 def module_binary_for(base: str) -> str:
     """The module program name an AddModule line needs for ``base``.
 

@@ -138,6 +138,29 @@ def polyglot_uses_real_names() -> list[str]:
 check("every AXText method Polyglot calls exists",
       polyglot_uses_real_names(), [])
 
+# --- the speech-server internals the module routing hangs off -------------
+# _set_family is private, and that is exactly why it needs a row: it is the
+# method that actually sends set_synthesis_voice, so routing by output
+# module patches it. Patching only the public set_voice_family looked right
+# and did nothing, because the per-utterance path never goes through it.
+
+check("SpeechServer._set_family exists (routing patches it)",
+      has("orca.speechdispatcherfactory", "SpeechServer", "_set_family"), True)
+check("SpeechServer.set_voice_family exists (the public path)",
+      has("orca.speechdispatcherfactory", "SpeechServer", "set_voice_family"), True)
+check("SpeechServer.set_output_module exists (routing calls it)",
+      has("orca.speechdispatcherfactory", "SpeechServer", "set_output_module"), True)
+check("SpeechServer.list_output_modules exists",
+      has("orca.speechdispatcherfactory", "SpeechServer", "list_output_modules"), True)
+check("_apply_voice_to_backend still routes through _set_family",
+      "_set_family" in open(
+          "/usr/share/orca/modules/speechdispatcherfactory.py"
+          if __import__("os").path.exists(
+              "/usr/share/orca/modules/speechdispatcherfactory.py")
+          else __import__("orca.speechdispatcherfactory",
+                          fromlist=["_"]).__file__,
+          encoding="utf-8").read(), True)
+
 width = max(len(r[0]) for r in rows)
 print()
 for name, want, got_, status in rows:
