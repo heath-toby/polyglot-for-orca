@@ -230,6 +230,43 @@ with tempfile.TemporaryDirectory() as tmp:
     check("a user-edited conf is left alone",
           open(written[0], encoding="utf-8").read(), "MINE\n")
 
+# --- a base that is not a real module ------------------------------------
+# Orca reported its output module as "default" on a machine whose modules
+# are voxin and espeak-ng. "default" is not an engine: there is no
+# default.conf to copy, so setup failed with a message about a missing
+# configuration file, which sent its reader to speechd.conf -- a file that
+# had nothing to do with it.
+
+with tempfile.TemporaryDirectory() as tmp:
+    tmpl = os.path.join(tmp, "voxin.conf")
+    with open(tmpl, "w", encoding="utf-8") as handle:
+        handle.write("Debug 0\n")
+    unreal = sm.plan(["en"], "default", ("voxin", "espeak-ng"))
+    check("a base that is not an installed module is kept as given",
+          unreal.base, "default")
+    # No default.conf exists to copy, so this is refused -- and the message
+    # must name what it looked for rather than implicate speechd.conf.
+    res = sm.apply_configuration(unreal, "sd_default", tmp)
+    check("...and applying it is refused", res.ok, False)
+    check("...naming the file it looked for", "default.conf" in res.error, True)
+    check("...and not blaming speechd.conf",
+          "not about your speechd.conf" in res.error, True)
+    check("...and writing nothing",
+          os.path.exists(os.path.join(tmp, "speechd.conf")), False)
+
+    # And current_plan must never hand apply a base like that in the first
+    # place when a real module is available to fall back to.
+    check("a real engine is preferred over an unreal name",
+          sm.plan(["en"], "voxin", ("voxin", "espeak-ng")).base, "voxin")
+
+    # The refusal for a genuinely missing settings file must not blame
+    # speechd.conf, which is what the first version of it did.
+    absent = sm.apply_configuration(
+        sm.plan(["en"], "voxin", ("voxin",)), "sd_voxin", tmp,
+        template=os.path.join(tmp, "absent.conf"))
+    check("a missing engine settings file says it is not speechd.conf",
+          "not about your speechd.conf" in absent.error, True)
+
 # --- the router: the part the saving depends on ---------------------------
 
 r = sm.Router({"de": "voxin-de", "en": "voxin-en"}, "voxin")

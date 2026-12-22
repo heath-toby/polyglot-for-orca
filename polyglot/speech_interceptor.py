@@ -3666,16 +3666,40 @@ def current_plan(config=None):
     if server is not None:
         try:
             available = tuple(server.list_output_modules() or ())
-            current = server.get_output_module() or ""
+            current = str(server.get_output_module() or "")
         except Exception as error:  # pylint: disable=broad-exception-caught
             _debug(f"current_plan: Orca's server could not be asked ({error})")
+
+    # Orca's answer is only believed when it names a module that exists.
+    # It reported "default" on a machine whose modules are voxin and
+    # espeak-ng, and "default" is not an engine: there is no default.conf to
+    # copy per-language settings from, so setup failed with a message about
+    # a missing configuration file and sent its reader to speechd.conf,
+    # which had nothing to do with it. Whatever Orca means by that name, it
+    # cannot be the engine, because the engine has to be something Speech
+    # Dispatcher will load.
+    if current and available and current not in available:
+        _debug(f"current_plan: Orca reports module {current!r}, which is not "
+               f"among {available}; asking Speech Dispatcher instead")
+        current = ""
 
     if not available or not current:
         asked_available, asked_current = speech_modules.query_modules()
         available = available or asked_available
-        current = current or asked_current
+        if not current or (asked_current and asked_current in available):
+            current = asked_current or current
         _debug(f"current_plan: asked Speech Dispatcher directly -> "
                f"{available}, current {current!r}")
+
+    # Last resort: if nothing names a usable module but some exist, take the
+    # first that has a configuration file we could copy. Better a working
+    # guess than a refusal the user cannot act on.
+    if available and current not in available:
+        for candidate in available:
+            if speech_modules.find_template_conf(candidate):
+                _debug(f"current_plan: falling back to {candidate!r}")
+                current = candidate
+                break
 
     return speech_modules.plan(cfg.enabled_languages, current, available)
 

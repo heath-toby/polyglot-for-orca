@@ -559,7 +559,10 @@ def apply_configuration(
     source = template or find_template_conf(plan_obj.base)
     if not source or not os.path.isfile(source):
         result.error = (
-            f"Could not find a configuration file for {plan_obj.base} to copy."
+            f"Could not find a settings file for the speech engine "
+            f"{plan_obj.base!r} to copy. Looked for {plan_obj.base}.conf in: "
+            + "; ".join(SYSTEM_MODULES_DIRS)
+            + ". This is not about your speechd.conf."
         )
         return result
 

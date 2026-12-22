@@ -1,5 +1,23 @@
 # Changelog
 
+## 3.3.2
+
+**"Could not find a configuration file for default to copy."** Orca reports its
+speech output module as `default` on this machine, whose modules are `voxin` and
+`espeak-ng`. `default` is not an engine, so there is no `default.conf` to copy
+per-language settings from -- and the refusal mentioned a configuration file,
+which sent its reader to `speechd.conf`, a file with nothing to do with it.
+
+Orca's answer is now believed only when it names a module Speech Dispatcher
+actually offers. When it does not, Polyglot asks Speech Dispatcher directly, and
+failing that takes the first available module whose settings file it can find:
+better a working guess than a refusal the user cannot act on.
+
+The refusals also say what they looked for and where, and state plainly that
+`speechd.conf` is not the problem. A message that blames the wrong file costs
+more than no message, and this one cost two rounds of looking at the right file
+and finding nothing wrong with it.
+
 ## 3.3.1
 
 **"Set Up Output Modules" reported no speech module on a machine that was
