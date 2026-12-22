@@ -1812,7 +1812,7 @@ class OutputModulesDialog(Gtk.Dialog):
 
     def _refresh(self):
         """Describe the current state. Reads only; changes nothing."""
-        from . import speech_interceptor
+        from . import speech_interceptor, speech_modules
 
         config = type("_Langs", (), {"enabled_languages": self._languages})()
         try:
@@ -1823,10 +1823,24 @@ class OutputModulesDialog(Gtk.Dialog):
             return
 
         if not self._plan.base:
-            self._status.set_text(
-                "No speech output module is active, so there is nothing to "
-                "set up. This usually means Orca is not using Speech "
-                "Dispatcher.")
+            # Say which of the two it is. The first version of this message
+            # blamed the configuration, which sent its reader looking at a
+            # speechd.conf that was perfectly fine: the real cause was that
+            # Orca's speech server had not been asked correctly.
+            available, current = speech_modules.query_modules()
+            if not available:
+                self._status.set_text(
+                    "Speech Dispatcher could not be reached, so Polyglot "
+                    "cannot tell which speech modules exist. This is not "
+                    "about your speechd.conf. Check that Speech Dispatcher "
+                    "is running, then reopen this window.")
+            else:
+                self._status.set_text(
+                    "Speech Dispatcher is running and offers: "
+                    + ", ".join(available)
+                    + f"; but the active module reads as {current!r}, which "
+                    "Polyglot cannot make per-language copies of. Please "
+                    "report this.")
             self._apply_button.set_sensitive(False)
             return
         if not self._plan.languages:

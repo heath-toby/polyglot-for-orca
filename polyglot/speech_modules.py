@@ -264,6 +264,33 @@ class Plan:
         return lines
 
 
+def query_modules():
+    """(available modules, the default module) asked of Speech Dispatcher.
+
+    Asked over a client of our own rather than through Orca's speech
+    manager, for the reason ``available_voices`` already records: the
+    manager's view is empty until the speech server has started, and an
+    extension is readied before that is guaranteed. Going straight to
+    Speech Dispatcher works at any point, which matters here because this
+    is reached from a settings dialog the user may open at any time.
+
+    Returns ``((), "")`` if Speech Dispatcher cannot be reached, which the
+    caller must treat as "unknown", never as "nothing installed".
+    """
+    try:
+        import speechd
+
+        client = speechd.SSIPClient("polyglot-modules")
+        try:
+            available = tuple(client.list_output_modules() or ())
+            current = client.get_output_module() or ""
+        finally:
+            client.close()
+        return available, current
+    except Exception:  # pylint: disable=broad-exception-caught
+        return (), ""
+
+
 def plan(enabled_languages, current_module: str, available_modules) -> Plan:
     """Work out the per-language modules for the engine now in use."""
     languages = routable_languages(enabled_languages)

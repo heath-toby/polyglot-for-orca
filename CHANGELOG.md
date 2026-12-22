@@ -1,5 +1,44 @@
 # Changelog
 
+## 3.3.1
+
+**"Set Up Output Modules" reported no speech module on a machine that was
+speaking perfectly well.** It asked Orca's speech manager which modules exist,
+and `get_server()` returns None until Orca's speech server has been built --
+extensions are readied before that is guaranteed. The dialog then blamed the
+configuration, which sent its reader to a `speechd.conf` that was entirely fine.
+
+`available_voices.py` had already recorded this exact trap in its docstring, for
+the same reason, and this is the second time it has been walked into. The module
+list is now asked of Speech Dispatcher over a client of Polyglot's own, which
+works at any point; Orca's server is still preferred when it is there, because it
+knows which module *Orca* is on rather than merely the default.
+
+Two consequences of the same ordering, fixed with it:
+
+- Routing was installed once at startup and gave up silently if the speech
+  server was not yet up. It now retries every two seconds for thirty seconds,
+  then says in the log that it has stopped and is still switching voices.
+- The refusal messages now name their own cause: whether Speech Dispatcher could
+  not be reached at all, or was reached and said something unexpected. A message
+  that blames the wrong thing costs more than no message.
+
+**Signature drift on `set_locus_of_focus`, found by the weekly upstream scan.**
+Orca's `FocusManager.set_locus_of_focus` has gained a bare `*` plus keyword-only
+`caret_offset` and `root`, which its web script passes. Polyglot's patch named
+the old parameters and forwarded them *positionally*, so against current upstream
+it would raise TypeError on every focus change -- taking out focus tracking
+entirely, not just the web path. It now takes `*args, **kwargs` and forwards them
+untouched, which works against the older signature (whose callers still pass
+`notify_script` positionally from a dozen sites), the newer one, and whatever is
+added next.
+
+`tests-signatures.py` adds 10 rows: it reads every `_patch` call out of the
+source by AST, resolves the real Orca method behind each, and fails when a
+replacement could not accept what Orca passes the original. Against the installed
+Orca it passes; it is what will catch this on the first test run after an
+upgrade, rather than a week later in a report.
+
 ## 3.3.0
 
 **Language switching can now be about 26 times faster.** Changing the synthesis

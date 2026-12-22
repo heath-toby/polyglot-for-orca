@@ -1150,15 +1150,7 @@ def install(config=None):
     # to switching voices, which is what every other install does.
     from . import speech_modules
     if _config.speech_switch_mode == speech_modules.MODE_MODULES:
-        if _install_module_routing():
-            # Warming speaks silence to each module, which must not happen
-            # on the install path: Orca is still starting up and the queue
-            # belongs to its own first announcement.
-            try:
-                from gi.repository import GLib
-                GLib.idle_add(_warm_modules_once)
-            except Exception:  # pylint: disable=broad-exception-caught
-                pass
+        _begin_module_routing()
 
     _installed = True
 
@@ -3194,7 +3186,19 @@ def _apply_patches():
 
             _original_set_locus = focus_manager.FocusManager.set_locus_of_focus
 
-            def _patched_set_locus(self, event, obj, notify_script=True, force=False):
+            # Everything after obj is taken and forwarded blind, on purpose.
+            # Orca's signature here moves: it used to be
+            # (event, obj, notify_script=True, force=False) with those two
+            # positional, and upstream has since put a bare ``*`` in front of
+            # them and added keyword-only ``caret_offset`` and ``root``, which
+            # the web script passes. Naming the parameters would therefore
+            # break twice over -- a TypeError on caret_offset from the newer
+            # Orca, and another on the positional ``False`` that the older one
+            # still passes from a dozen call sites. Taking *args/**kwargs and
+            # handing them straight on works against both, and against the next
+            # argument to be added, which is the point: this patch has no
+            # business knowing what they are.
+            def _patched_set_locus(self, event, obj, *args, **kwargs):
                 # Before the original, not after: obj is handed to us, and
                 # _container_line reads the line straight off it rather than
                 # asking the focus manager, so nothing has to have settled
@@ -3208,7 +3212,7 @@ def _apply_patches():
                     obj, None, "focus-braille")
                 try:
                     return _original_set_locus(
-                        self, event, obj, notify_script, force)
+                        self, event, obj, *args, **kwargs)
                 finally:
                     # This is the window-switch case, and it is why the
                     # redraw rebuilds for obj rather than refreshing: at this
@@ -3332,6 +3336,66 @@ def _apply_patches():
 
 
 # --- Keybinding registration ---
+
+#: How long to keep waiting for Orca's speech server before giving up on
+#: routing. Orca readies extensions before the speech server is guaranteed
+#: to exist -- the same ordering that made the settings dialog report no
+#: output module -- so routing cannot simply be installed at install time
+#: and assumed to have worked. Thirty seconds is far longer than start-up
+#: takes and still terminates.
+_ROUTING_WAIT_SECONDS = 30
+_ROUTING_RETRY_MS = 2000
+_routing_deadline = None
+
+
+def _begin_module_routing():
+    """Install routing now if possible, otherwise keep trying briefly."""
+    global _routing_deadline
+
+    if _install_module_routing():
+        _schedule_warm_up()
+        return
+
+    import time as _time
+    _routing_deadline = _time.monotonic() + _ROUTING_WAIT_SECONDS
+    try:
+        from gi.repository import GLib
+        GLib.timeout_add(_ROUTING_RETRY_MS, _retry_module_routing)
+    except Exception:  # pylint: disable=broad-exception-caught
+        pass
+
+
+def _retry_module_routing():
+    """Timeout callback: keep trying until the speech server turns up."""
+    import time as _time
+
+    if not _installed:
+        return False  # Polyglot has gone; stop.
+    if _router is not None:
+        return False  # Already installed by an earlier tick.
+    if _routing_deadline is not None and _time.monotonic() > _routing_deadline:
+        log.info(
+            "Polyglot: gave up waiting for Orca's speech server; "
+            "still switching languages by voice")
+        return False
+    if _install_module_routing():
+        _schedule_warm_up()
+        return False
+    return True  # Try again.
+
+
+def _schedule_warm_up():
+    """Warm the modules off the install path, on an idle callback.
+
+    Not inline: warming speaks silence to each module, and during start-up
+    the speech queue belongs to Orca's own first announcement.
+    """
+    try:
+        from gi.repository import GLib
+        GLib.idle_add(_warm_modules_once)
+    except Exception:  # pylint: disable=broad-exception-caught
+        pass
+
 
 def _warm_modules_once():
     """GLib idle callback: warm the modules, then never run again."""
@@ -3578,19 +3642,41 @@ def _speech_server():
 
 
 def current_plan(config=None):
-    """What routing by module needs right now. Reads only; changes nothing."""
+    """What routing by module needs right now. Reads only; changes nothing.
+
+    The module list is asked of Speech Dispatcher directly, not through
+    Orca's speech manager. Going through the manager looked tidier and was
+    wrong: ``get_server()`` returns None until Orca's speech server has been
+    built, so opening the settings dialog reported "no speech output module
+    is active" on a machine that was speaking perfectly well through voxin.
+    ``available_voices`` had already recorded this trap in its docstring,
+    for the same reason, and this is the second time it has been walked
+    into.
+
+    Orca's server is still preferred when it is there, since it knows which
+    module *Orca* is on rather than which is merely the default; Speech
+    Dispatcher is the fallback that makes the answer available at any time.
+    """
     from . import speech_modules
 
     cfg = config or _config
+    available, current = (), ""
+
     server = _speech_server()
-    if server is None:
-        return speech_modules.plan(cfg.enabled_languages, "", ())
-    try:
-        available = server.list_output_modules()
-        current = server.get_output_module()
-    except Exception as error:  # pylint: disable=broad-exception-caught
-        _debug(f"current_plan: cannot query modules ({error})")
-        return speech_modules.plan(cfg.enabled_languages, "", ())
+    if server is not None:
+        try:
+            available = tuple(server.list_output_modules() or ())
+            current = server.get_output_module() or ""
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            _debug(f"current_plan: Orca's server could not be asked ({error})")
+
+    if not available or not current:
+        asked_available, asked_current = speech_modules.query_modules()
+        available = available or asked_available
+        current = current or asked_current
+        _debug(f"current_plan: asked Speech Dispatcher directly -> "
+               f"{available}, current {current!r}")
+
     return speech_modules.plan(cfg.enabled_languages, current, available)
 
 
@@ -3601,7 +3687,9 @@ def _install_module_routing():
 
     server = _speech_server()
     if server is None:
-        log.warning("Polyglot: no speech server, staying on voice switching")
+        # Not a failure: Orca readies extensions before its speech server is
+        # guaranteed to exist. The caller retries.
+        _debug("_install_module_routing: speech server not up yet")
         return False
 
     plan_obj = current_plan()
