@@ -30,6 +30,7 @@ Usage: python3 tests-signatures.py
 from __future__ import annotations
 
 import ast
+import importlib
 import inspect
 import os
 import sys
@@ -170,6 +171,164 @@ check("every patched method can accept what Orca passes it", unsafe, [])
 # unresolvable, and that is worth seeing rather than silently passing.
 check("every patched method resolved against the installed Orca",
       unresolved, [])
+
+# --- the other half: what Polyglot CALLS, not just what it accepts -------
+# The gap that let the kill_flash break through. This suite compared each
+# replacement's signature against Orca's, which was the easy half: a
+# replacement only has to be able to *receive* what Orca sends. It must also
+# *send* something Orca can receive, and that is where upstream's
+# "Make boolean options keyword-only" (431214d02) landed: ``kill_flash``
+# grew a bare ``*``, Polyglot still called ``_original_kill_flash(restore_saved)``
+# positionally, and every presentation raised
+# "kill_flash() takes 0 positional arguments but 1 was given".
+#
+# A forwarded ``*args``/``**kwargs`` is safe by construction and skipped;
+# a named positional is what gets checked.
+
+def original_calls():
+    """Every ``_original_*(...)`` / ``_orig_*(...)`` call in the interceptor."""
+    found = []
+    for node in ast.walk(TREE):
+        if not isinstance(node, ast.Call):
+            continue
+        fname = getattr(node.func, "id", "")
+        if not fname.startswith(("_original_", "_orig_")):
+            continue
+        stripped = fname.replace("_original_", "", 1).replace("_orig_", "", 1)
+        found.append((fname, stripped, node))
+    return found
+
+
+def orca_target_for(stripped):
+    """The Orca callable a ``_original_<stripped>`` name refers to."""
+    best = None
+    for owner_expr, attr, _ in CALLS:
+        if attr == stripped or attr.startswith(stripped) or stripped.startswith(attr):
+            resolved = resolve(owner_expr, attr)
+            if resolved is not None and (best is None or attr == stripped):
+                best = resolved
+                if attr == stripped:
+                    break
+    return best
+
+
+ORIGINAL_CALLS = original_calls()
+check("outbound calls to Orca originals are discoverable",
+      len(ORIGINAL_CALLS) > 0, True)
+
+bad_calls = []
+checked_calls = 0
+for fname, stripped, node in ORIGINAL_CALLS:
+    target = orca_target_for(stripped)
+    if target is None:
+        continue
+    # Blind forwarding cannot drift; only a named positional can.
+    if any(isinstance(a, ast.Starred) for a in node.args) or node.keywords and any(
+            k.arg is None for k in node.keywords):
+        continue
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        continue
+    checked_calls += 1
+    params = list(sig.parameters.values())
+    kwonly = {pm.name for pm in params
+              if pm.kind == inspect.Parameter.KEYWORD_ONLY}
+    positional_slots = [pm for pm in params
+                        if pm.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                                       inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    has_varargs = any(pm.kind == inspect.Parameter.VAR_POSITIONAL
+                      for pm in params)
+    n_positional = len(node.args)
+    if not has_varargs and n_positional > len(positional_slots):
+        # Name the parameter that moved, so the failure says what to do.
+        overflow = [pm for pm in params
+                    if pm.kind == inspect.Parameter.KEYWORD_ONLY][:1]
+        moved = overflow[0].name if overflow else "?"
+        bad_calls.append(
+            f"{fname} passes {n_positional} positional arg(s) but Orca's "
+            f"{target.__name__}{sig} accepts {len(positional_slots)}; "
+            f"pass {moved}= by keyword")
+    for kw in node.keywords:
+        if kw.arg and kw.arg not in sig.parameters:
+            bad_calls.append(
+                f"{fname} passes {kw.arg}=, which Orca's "
+                f"{target.__name__}{sig} does not accept")
+    # A keyword-only parameter handed over positionally is the exact bug.
+    for index, pm in enumerate(positional_slots):
+        if index < n_positional and pm.name in kwonly:
+            bad_calls.append(
+                f"{fname} passes {pm.name} positionally, but Orca now takes "
+                f"it keyword-only")
+
+check("every call Polyglot makes to an Orca original is accepted by it",
+      bad_calls, [])
+check("outbound calls were actually checked, not all skipped",
+      checked_calls > 0, True)
+
+# The regression itself, named, so it cannot come back quietly.
+kf = [n for f, st, n in ORIGINAL_CALLS if st == "kill_flash"]
+check("the kill_flash call exists", len(kf), 1)
+check("...and forwards blind rather than naming restore_saved positionally",
+      bool(kf) and any(isinstance(a, ast.Starred) for a in kf[0].args), True)
+
+# --- direct calls into Orca modules, not only the patched originals ------
+# The second gap. The outbound-call check above only follows
+# ``_original_*`` names, which are the methods Polyglot replaced. Polyglot
+# also calls straight into Orca's modules -- ``braille.refresh``,
+# ``braille.set_contraction_table`` -- and "Make boolean options
+# keyword-only" put a bare ``*`` into several of those too
+# (``refresh(*, pan_to_cursor, target_cursor_cell, stop_flash)``,
+# ``try_reposition_cursor(accessible, *, selection_changed)``). Those calls
+# sit in the braille redraw path, so a drift there is a silent display.
+
+DIRECT_MODULES = {"braille": "orca.braille"}
+
+direct_bad = []
+direct_checked = 0
+for node in ast.walk(TREE):
+    if not isinstance(node, ast.Call):
+        continue
+    func = node.func
+    if not (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)):
+        continue
+    mod_alias = func.value.id
+    if mod_alias not in DIRECT_MODULES:
+        continue
+    try:
+        module = importlib.import_module(DIRECT_MODULES[mod_alias])
+    except Exception:
+        continue
+    target = getattr(module, func.attr, None)
+    if target is None or not callable(target):
+        continue
+    if any(isinstance(a, ast.Starred) for a in node.args):
+        continue
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        continue
+    direct_checked += 1
+    args = [object()] * len(node.args)
+    kwargs = {k.arg: object() for k in node.keywords if k.arg}
+    try:
+        sig.bind(*args, **kwargs)
+    except TypeError as error:
+        direct_bad.append(
+            f"{mod_alias}.{func.attr}(...) with {len(node.args)} positional "
+            f"and {sorted(kwargs)} keyword: {error} "
+            f"-- Orca now has {func.attr}{sig}")
+
+check("every direct call into an Orca module is accepted by it",
+      direct_bad, [])
+check("direct calls were actually checked, not all skipped",
+      direct_checked > 0, True)
+check("braille.refresh is called by keyword, as Orca now requires",
+      any("refresh" in ast.unparse(n.func) and not n.args
+          for n in ast.walk(TREE)
+          if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+          and getattr(n.func.value, "id", "") == "braille"
+          and n.func.attr == "refresh"), True)
 
 # --- the specific regression --------------------------------------------
 # Kept as its own row, naming the method, so the next person reading a

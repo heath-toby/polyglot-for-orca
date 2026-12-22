@@ -267,6 +267,67 @@ with tempfile.TemporaryDirectory() as tmp:
     check("a missing engine settings file says it is not speechd.conf",
           "not about your speechd.conf" in absent.error, True)
 
+# --- the configuration drifting from the languages -----------------------
+# A language enabled after setup has no module, falls back to switching
+# voices, and therefore *works* -- which is the problem: nothing says that
+# one language is now paying ~150 ms a switch while the others pay ~5. A
+# language turned off is worse: its module keeps being started, holding an
+# engine and an audio stream nothing will ask for.
+
+settled = sm.plan(["de", "en"], "voxin", ("voxin", "voxin-de", "voxin-en"))
+check("a matching configuration needs no update", settled.needs_update, False)
+check("...and has nothing stale", settled.stale, [])
+
+added = sm.plan(["de", "en", "ru"], "voxin", ("voxin", "voxin-de", "voxin-en"))
+check("a newly enabled language needs an update", added.needs_update, True)
+check("...and is named as missing", sorted(added.missing), ["ru"])
+check("...while the others keep routing", sorted(added.present), ["de", "en"])
+
+removed = sm.plan(["en"], "voxin", ("voxin", "voxin-de", "voxin-en"))
+check("a disabled language leaves a stale module", removed.stale, ["voxin-de"])
+check("...which needs an update", removed.needs_update, True)
+check("...and is dropped from the regenerated block",
+      'voxin-de' in sm.render_block(removed, "sd_voxin"), False)
+
+check("a never-configured setup needs an update",
+      sm.plan(["de"], "voxin", ("voxin",)).needs_update, True)
+# With nothing enabled the add-on is effectively off; nagging about a stale
+# module then is noise, so this is deliberately False.
+check("no languages enabled does not nag",
+      sm.plan([], "voxin", ("voxin", "voxin-de")).needs_update, False)
+check("another engine's module is never called stale",
+      sm.plan(["en"], "voxin", ("voxin", "espeak-ng", "voxin-en")).stale, [])
+
+# --- finding Speech Dispatcher's parts, on any machine -------------------
+# These were a hard-coded list that named one vendor's /opt path, which
+# works on the machine it was written on and nowhere else.
+
+bins = sm.module_binary_dirs()
+confs = sm.system_modules_dirs()
+check("no vendor is hard-coded in the binary search",
+      [d for d in bins if "voxin" in d and "*" not in d and not os.path.isdir(d)], [])
+check("the search has no duplicates", len(bins), len(set(bins)))
+check("conf search has no duplicates", len(confs), len(set(confs)))
+check("the standard system module directory is searched",
+      any(d.endswith("libexec/speech-dispatcher-modules") for d in bins), True)
+check("the standard system conf directory is searched",
+      "/etc/speech-dispatcher/modules" in confs, True)
+check("the user's own conf directory is searched first",
+      confs[0], os.path.normpath(os.path.join(sm.CONFIG_DIR, sm.MODULES_SUBDIR)))
+
+# SPEECHD_MODULE_PATH is how Speech Dispatcher itself is told, so it wins.
+_saved = os.environ.get("SPEECHD_MODULE_PATH")
+os.environ["SPEECHD_MODULE_PATH"] = "/tmp/first-place:/tmp/second-place"
+check("SPEECHD_MODULE_PATH is honoured, and first",
+      sm.module_binary_dirs()[:2], ("/tmp/first-place", "/tmp/second-place"))
+os.environ["SPEECHD_MODULE_PATH"] = ""
+check("an empty SPEECHD_MODULE_PATH contributes nothing",
+      [d for d in sm.module_binary_dirs() if d in ("", ".")], [])
+if _saved is None:
+    os.environ.pop("SPEECHD_MODULE_PATH", None)
+else:
+    os.environ["SPEECHD_MODULE_PATH"] = _saved
+
 # --- the router: the part the saving depends on ---------------------------
 
 r = sm.Router({"de": "voxin-de", "en": "voxin-en"}, "voxin")

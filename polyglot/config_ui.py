@@ -1637,9 +1637,61 @@ class PolyglotSettingsWindow(Gtk.Window):
 
     def _on_save_clicked(self, button):
         self._save_config()
+        if self._offer_module_update():
+            # The setup dialog has been shown and dealt with; close as usual.
+            pass
         _suspend_events()
         self.destroy()
         GLib.timeout_add(500, _resume_events)
+
+    def _offer_module_update(self):
+        """If the languages no longer match the modules, offer to fix it.
+
+        Enabling a language after setting the modules up is handled
+        correctly -- the new language simply falls back to switching voices
+        -- and that is exactly the problem: everything keeps working, so
+        nothing says that one language is now paying about 150 ms a switch
+        while the others pay 5. Turning a language *off* is worse: its
+        module keeps being started, holding an engine and an audio stream
+        for a language nothing will ask for.
+
+        So the drift is detected the moment the languages are saved, and
+        the same setup dialog is opened with a line explaining why it
+        appeared. Returns True if it was shown.
+        """
+        from . import speech_interceptor, speech_modules
+
+        if self._config.speech_switch_mode != speech_modules.MODE_MODULES:
+            return False
+        try:
+            plan_obj = speech_interceptor.current_plan(self._config)
+        except Exception:  # pylint: disable=broad-exception-caught
+            return False
+        if not plan_obj.needs_update:
+            return False
+
+        reason = []
+        if plan_obj.missing:
+            reason.append(
+                "These languages have no speech module yet, so they are still "
+                "switching the slow way: "
+                + ", ".join(sorted(plan_obj.missing)) + ".")
+        if plan_obj.stale:
+            reason.append(
+                "These modules are still being started for languages you have "
+                "turned off: " + ", ".join(plan_obj.stale) + ".")
+        reason.append(
+            "Press Apply to bring the Speech Dispatcher configuration back "
+            "into line with your languages.")
+
+        dialog = OutputModulesDialog(
+            self, [code for code, check in self._lang_checks.items()
+                   if check.get_active()],
+            reason=" ".join(reason))
+        dialog.show_all()
+        dialog.run()
+        dialog.destroy()
+        return True
 
     def _on_delete(self, window, event):
         _suspend_events()
@@ -1742,11 +1794,12 @@ class OutputModulesDialog(Gtk.Dialog):
     recovery instruction on screen before they press it.
     """
 
-    def __init__(self, parent, languages=()):
+    def __init__(self, parent, languages=(), reason=""):
         super().__init__(title="Set Up Output Modules", transient_for=parent,
                          modal=True)
         _suspend_events()
         self.applied = False
+        self._reason = reason
         self._languages = list(languages)
         self._plan = None
         self.set_default_size(560, -1)
@@ -1770,6 +1823,20 @@ class OutputModulesDialog(Gtk.Dialog):
             "remove them by hand later."
         )
         box.pack_start(intro, False, False, 0)
+
+        # Why this window appeared, when it was not opened by hand. First,
+        # and in its own label, so a screen reader reaches it before the
+        # general explanation rather than after it.
+        if self._reason:
+            why = Gtk.Label()
+            why.set_line_wrap(True)
+            why.set_xalign(0.0)
+            why.set_selectable(True)
+            why.set_text(self._reason)
+            atk_why = why.get_accessible()
+            if atk_why:
+                atk_why.set_name("Why this is being asked")
+            box.pack_start(why, False, False, 0)
 
         self._status = Gtk.Label()
         self._status.set_line_wrap(True)
@@ -1852,13 +1919,24 @@ class OutputModulesDialog(Gtk.Dialog):
 
         lines = [f"Speech engine in use: {self._plan.base}", ""]
         lines.extend(self._plan.describe())
-        if self._plan.ready:
+        if self._plan.stale:
+            lines += ["",
+                      "Still being started for languages you have turned off: "
+                      + ", ".join(self._plan.stale)
+                      + ". Applying removes them."]
+        if self._plan.ready and not self._plan.stale:
             lines += ["", "Every language already has its module. There is "
                           "nothing to add."]
             self._apply_button.set_sensitive(False)
         else:
-            lines += ["", f"Apply will add {len(self._plan.missing)} module(s) "
-                          "and restart is needed before they can be used."]
+            todo = []
+            if self._plan.missing:
+                todo.append(f"add {len(self._plan.missing)} module(s)")
+            if self._plan.stale:
+                todo.append(f"remove {len(self._plan.stale)}")
+            lines += ["", "Apply will " + " and ".join(todo)
+                      + "; Speech Dispatcher must restart before the change "
+                        "takes effect."]
             self._apply_button.set_sensitive(True)
         self._status.set_text("\n".join(lines))
 
@@ -1951,7 +2029,21 @@ class OutputModulesDialog(Gtk.Dialog):
                       + os.path.join(speech_modules.CONFIG_DIR,
                                      speech_modules.MODULES_SUBDIR) + "."]
         else:
-            lines += ["", "All of them loaded. Restart Orca, or reload "
-                          "Polyglot, to start routing languages through them."]
+            # Pick the new modules up now rather than telling the user to
+            # restart: the routing mapping is just a swapped object, so it
+            # can take effect on the next utterance.
+            routed = -1
+            try:
+                routed = speech_interceptor.rebuild_module_routing()
+            except Exception:  # pylint: disable=broad-exception-caught
+                routed = -1
+            if routed > 0:
+                lines += ["", f"All of them loaded, and {routed} language(s) "
+                              "are now being routed through them. No restart "
+                              "needed."]
+            else:
+                lines += ["", "All of them loaded. Restart Orca, or reload "
+                              "Polyglot, to start routing languages through "
+                              "them."]
         self._restart_button.set_sensitive(False)
         self._status.set_text("\n".join(lines))

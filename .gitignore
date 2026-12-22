@@ -3,3 +3,9 @@ __pycache__/
 .venv/
 *.tar.xz
 debug.log
+
+# Personal settings dumps. A dconf dump of this add-on's settings names the
+# voices, braille tables and languages of whoever made it, which has no place
+# in a repository other people are meant to use.
+*_settings_backup.dconf
+*settings_backup*.dconf

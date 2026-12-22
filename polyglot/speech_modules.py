@@ -55,6 +55,7 @@ opted into; :func:`plan` reports what is missing and
 
 from __future__ import annotations
 
+import glob
 import os
 import re
 import shutil
@@ -87,26 +88,65 @@ CONFIG_DIR = os.path.join(
 #: MODULES -- so each language genuinely needs its own copy.
 MODULES_SUBDIR = "modules"
 
-#: Where module programs live. Searched in this order when checking that a
-#: module named in the generated block can actually be started.
-MODULE_BINARY_DIRS = (
-    os.path.join(
-        os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
-        "..", "libexec", "speech-dispatcher-modules",
-    ),
-    os.path.expanduser("~/.local/libexec/speech-dispatcher-modules"),
-    "/opt/voxin/usr/lib64/speech-dispatcher-modules",
-    "/usr/libexec/speech-dispatcher-modules",
-    "/usr/lib64/speech-dispatcher-modules",
-    "/usr/lib/speech-dispatcher-modules",
+#: Extra places to look for Speech Dispatcher's parts, beyond the standard
+#: ones. A third-party synthesiser often installs under ``/opt``, so those
+#: are found by glob rather than named: hard-coding one vendor's path would
+#: make this work on the machine it was written on and nowhere else.
+_OPT_GLOBS = (
+    "/opt/*/usr/lib*/speech-dispatcher-modules",
+    "/opt/*/lib*/speech-dispatcher-modules",
+)
+_OPT_CONF_GLOBS = (
+    "/opt/*/etc/speech-dispatcher/modules",
 )
 
-#: Where a distribution puts the stock module configurations, used as the
-#: template for each generated copy.
-SYSTEM_MODULES_DIRS = (
-    "/opt/voxin/etc/speech-dispatcher/modules",
-    "/etc/speech-dispatcher/modules",
-)
+
+def _data_home() -> str:
+    return (os.environ.get("XDG_DATA_HOME")
+            or os.path.expanduser("~/.local/share"))
+
+
+def module_binary_dirs() -> tuple[str, ...]:
+    """Where module programs may live, most specific first.
+
+    Built rather than fixed. ``SPEECHD_MODULE_PATH`` is honoured first
+    because that is how Speech Dispatcher itself is told, then the user's
+    own directory, then the standard system ones, then anything under
+    ``/opt`` that looks right.
+    """
+    found = []
+    for entry in (os.environ.get("SPEECHD_MODULE_PATH") or "").split(":"):
+        if entry.strip():
+            found.append(entry.strip())
+    found.append(os.path.join(_data_home(), "..", "libexec",
+                              "speech-dispatcher-modules"))
+    found.append(os.path.expanduser("~/.local/libexec/speech-dispatcher-modules"))
+    found.extend((
+        "/usr/libexec/speech-dispatcher-modules",
+        "/usr/lib64/speech-dispatcher-modules",
+        "/usr/lib/speech-dispatcher-modules",
+        "/usr/local/libexec/speech-dispatcher-modules",
+    ))
+    for pattern in _OPT_GLOBS:
+        found.extend(sorted(glob.glob(pattern)))
+    return tuple(dict.fromkeys(os.path.normpath(d) for d in found))
+
+
+def system_modules_dirs() -> tuple[str, ...]:
+    """Where stock module settings files may live, most specific first.
+
+    One of these holds the file copied per language. A synthesiser packaged
+    under ``/opt`` keeps its own there, which is why those are globbed.
+    """
+    found = [os.path.join(CONFIG_DIR, MODULES_SUBDIR)]
+    for pattern in _OPT_CONF_GLOBS:
+        found.extend(sorted(glob.glob(pattern)))
+    found.extend((
+        "/etc/speech-dispatcher/modules",
+        "/usr/local/etc/speech-dispatcher/modules",
+        "/usr/share/speech-dispatcher/modules",
+    ))
+    return tuple(dict.fromkeys(os.path.normpath(d) for d in found))
 
 
 def base_module_name(module: str, languages=(), available=()) -> str:
@@ -236,6 +276,33 @@ class Plan:
         return [m for m in self.available if not self.is_ours(m)]
 
     @property
+    def stale(self) -> list[str]:
+        """Our modules that exist for languages no longer enabled.
+
+        They are not merely untidy: each is a module process Speech
+        Dispatcher starts and keeps alive, holding an engine and an audio
+        stream for a language nothing will ever ask for. Re-applying drops
+        them, because the block is rewritten whole.
+        """
+        wanted = {module_name(self.base, lang) for lang in self.languages}
+        return [m for m in self.available if self.is_ours(m) and m not in wanted]
+
+    @property
+    def needs_update(self) -> bool:
+        """Whether the written configuration no longer matches the languages.
+
+        The question behind the dialog that offers to rewrite it. True when
+        a language has been enabled since setup and has no module, or when
+        one has been turned off and its module is still being started.
+
+        This exists because the failure was *silent*. A language with no
+        module is handled correctly -- it falls back to switching voices --
+        so everything still works and nothing says that one language is
+        now paying 150 ms a switch while the others pay 5.
+        """
+        return bool(self.languages) and bool(self.missing or self.stale)
+
+    @property
     def ready(self) -> bool:
         """True when every routable language already has its module."""
         return bool(self.languages) and not self.missing
@@ -349,7 +416,7 @@ def render_block(plan_obj: Plan, module_binary: str) -> str:
 def find_module_binary(name: str) -> str | None:
     """The program that runs module ``name``, or None if it is not found."""
     binary = module_binary_for(name)
-    for directory in MODULE_BINARY_DIRS:
+    for directory in module_binary_dirs():
         candidate = os.path.normpath(os.path.join(directory, binary))
         if os.path.isfile(candidate):
             return candidate
@@ -376,7 +443,7 @@ def strip_block(existing: str) -> str:
 
 def find_template_conf(base: str) -> str | None:
     """The stock configuration file for ``base``, to copy per language."""
-    for directory in SYSTEM_MODULES_DIRS:
+    for directory in system_modules_dirs():
         candidate = os.path.join(directory, f"{base}.conf")
         if os.path.isfile(candidate):
             return candidate
@@ -435,6 +502,11 @@ class Router:
     @property
     def current_module(self) -> str:
         return self._current
+
+    @property
+    def original_module(self) -> str:
+        """What to put back when routing stops."""
+        return self._original_module
 
     def module_for(self, lang_code: str) -> str | None:
         """The module that speaks ``lang_code``, or None to use a voice."""
@@ -561,7 +633,7 @@ def apply_configuration(
         result.error = (
             f"Could not find a settings file for the speech engine "
             f"{plan_obj.base!r} to copy. Looked for {plan_obj.base}.conf in: "
-            + "; ".join(SYSTEM_MODULES_DIRS)
+            + "; ".join(system_modules_dirs())
             + ". This is not about your speechd.conf."
         )
         return result

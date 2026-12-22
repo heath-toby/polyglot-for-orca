@@ -3289,7 +3289,19 @@ def _apply_patches():
                 _note_display_rendered()
                 _describe_display("after flash timeout")
 
-        def _patched_kill_flash(restore_saved=True):
+        def _patched_kill_flash(*args, **kwargs):
+            # Taken and forwarded blind, like _patched_set_locus, and for the
+            # reason that broke this one: upstream put a bare ``*`` in front
+            # of ``restore_saved`` ("Make boolean options keyword-only",
+            # 431214d02), so ``_original_kill_flash(restore_saved)`` became
+            # "kill_flash() takes 0 positional arguments but 1 was given".
+            # Orca kills a flash on essentially every presentation, and this
+            # call was guarded by a bare ``finally`` with no ``except``, so
+            # the TypeError went straight back into Orca and took the
+            # presentation with it -- word echo, the deleted character and
+            # browse-mode content all went silent at once.
+            restore_saved = kwargs.get(
+                "restore_saved", args[0] if args else True)
             # We always restore (regardless of restore_saved). When the
             # caller is about to render fresh content, that content's
             # update_braille will overwrite our restore — a harmless
@@ -3317,7 +3329,8 @@ def _apply_patches():
                        f"tables restored to {before} -> "
                        f"{(_current_contraction_table, _current_brltty_text_table)}")
             try:
-                return _original_kill_flash(restore_saved)
+                # Exactly what Orca passed, however it passed it.
+                return _original_kill_flash(*args, **kwargs)
             finally:
                 # Only the restoring form re-translates: Orca drops the line
                 # caches there. kill_flash(restore_saved=False) keeps both
@@ -3598,6 +3611,14 @@ def reload_config():
         _detector = None
         return
 
+    # The languages may have changed, and the routing mapping is built from
+    # them. Without this, enabling a language, setting its module up and
+    # saving would leave it switching voices until Orca was restarted.
+    try:
+        rebuild_module_routing()
+    except Exception as error:  # pylint: disable=broad-exception-caught
+        _debug(f"reload_config: could not rebuild routing ({error})")
+
     from .language_detector import LanguageDetector
     _detector = LanguageDetector(
         enabled_languages=_config.enabled_languages,
@@ -3629,6 +3650,13 @@ def reload_config():
 # doing everything else it does.
 
 _router = None
+
+#: Whether the speech server's methods have been patched for routing. Kept
+#: apart from ``_router`` because the mapping can be swapped without
+#: re-patching: the patched closures read ``_router`` from module scope, so
+#: replacing it changes the routing live. That is what makes picking up a
+#: newly enabled language cheap.
+_routing_patched = False
 
 
 def _speech_server():
@@ -3798,6 +3826,8 @@ def _install_module_routing():
         return original_set_voice_family(family)
 
     _patch(server, "set_voice_family", _patched_set_voice_family)
+    global _routing_patched
+    _routing_patched = True
     log.info(
         f"Polyglot: routing languages by output module "
         f"({len(plan_obj.present)} of {len(plan_obj.languages)} languages)"
@@ -3822,6 +3852,52 @@ def _install_module_routing():
 #: and voice without speaking leaves the first real utterance at 199 ms,
 #: while speaking this first brings it down to 5 ms.
 WARM_UP_TEXT = "  "
+
+
+def rebuild_module_routing():
+    """Pick up a change to the enabled languages without restarting Orca.
+
+    The mapping is swapped rather than re-patched. The patched methods read
+    ``_router`` from module scope, so a new Router with a new mapping takes
+    effect on the next utterance -- and re-patching would mean unpatching
+    first, which would have to be surgical because ``_unpatch_all`` would
+    take the speech and braille hooks with it.
+
+    Returns the number of languages now routed, or -1 if routing is not in
+    use at all.
+    """
+    global _router
+    from . import speech_modules
+
+    if _config is None or _config.speech_switch_mode != speech_modules.MODE_MODULES:
+        return -1
+
+    if not _routing_patched:
+        # Never installed -- the usual reason is that the modules did not
+        # exist when Polyglot started and have just been created.
+        _begin_module_routing()
+        return len(_router.mapping) if _router is not None else -1
+
+    plan_obj = current_plan()
+    if not plan_obj.usable:
+        _debug("rebuild_module_routing: no usable modules; routing stays idle")
+        return 0
+
+    previous = _router
+    original = previous.original_module if previous is not None else plan_obj.base
+    _router = speech_modules.Router(plan_obj.present, original)
+
+    # Carry over what is already warm, so a rebuild does not re-warm modules
+    # that are hot: the warm-up is silent but it is not free.
+    if previous is not None:
+        for module in previous.mapping.values():
+            if module not in previous.unwarmed():
+                _router.note_switched(module)
+        _router.note_switched(previous.current_module)
+
+    _debug(f"rebuild_module_routing: mapping now {plan_obj.present}")
+    _schedule_warm_up()
+    return len(plan_obj.present)
 
 
 def warm_modules():

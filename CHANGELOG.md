@@ -1,5 +1,67 @@
 # Changelog
 
+## 3.3.4
+
+**Fixes total silence on Orca master.** Orca made `braille.kill_flash`'s
+`restore_saved` keyword-only ("Make boolean options keyword-only",
+`431214d02`, 21 Dec). Polyglot still called
+`_original_kill_flash(restore_saved)` positionally, so every call raised
+`TypeError: kill_flash() takes 0 positional arguments but 1 was given`.
+
+Three things turned one line into total silence:
+
+1. Orca kills a flash on essentially every presentation, so the call is one
+   of the hottest paths in the add-on.
+2. The call sat in a `try:` with only a `finally:` and no `except:`, so the
+   TypeError went straight back into Orca and took the presentation with it.
+   Word echo, the deleted character and browse-mode content all went silent
+   together, which is why this looked like a speech bug rather than a
+   braille one.
+3. Nothing tested it. `tests-signatures.py` checked that each replacement
+   could *receive* what Orca sends, never that Polyglot *sends* something
+   Orca can receive.
+
+The call now forwards `*args, **kwargs` blind, the same pattern that had
+already saved `set_locus_of_focus` from this exact upstream change.
+
+**This was never a 3.3.x regression.** v3.2.2 contains the identical
+positional call and fails the same way on this Orca; it only looked clean
+because it was tested against an older build. Routing by output module was
+not involved: its log showed the routing installed, three modules warmed,
+103 successful routings and no errors.
+
+**Two new guards**, each verified by reintroducing the bug it is meant to
+catch:
+
+- every outbound call to a patched Orca original is bound against the live
+  signature, so a parameter that becomes keyword-only fails the suite
+  instead of the screen reader;
+- every direct call into an Orca module is bound the same way, which covers
+  `braille.refresh` and `braille.try_reposition_cursor` — both also
+  keyword-only now.
+
+**Also in this release, from the same day's work.**
+
+*Telling you when the output modules no longer match your languages.* Enabling
+a language after setting the modules up was handled correctly -- the new
+language fell back to switching voices -- and that was the problem: everything
+kept working, so nothing said that one language was now paying about 150 ms a
+switch while the others paid 5. Turning a language off was worse: its module
+kept being started, holding an engine and an audio stream for a language
+nothing would ask for. Saving settings now checks, and opens the setup dialog
+with a line explaining why it appeared. Applying no longer needs a restart
+either: the routing map is swapped in place, so the new modules take effect on
+the next utterance.
+
+*Made fit to share.* Two things in here only worked on the machine it was
+written on. The search for Speech Dispatcher's module programs and settings
+files named one synthesiser's `/opt` prefix outright; it is now built from
+`SPEECHD_MODULE_PATH`, the user's own directories, the standard system ones,
+and a glob of `/opt`, so a third-party engine is found by pattern rather than
+by name. And a dconf dump of the author's own settings -- naming his voices,
+braille tables and languages -- had been committed since the first release and
+referenced by nothing; it is gone, and `*settings_backup*.dconf` is ignored.
+
 ## 3.3.3
 
 **Routing by output module now actually works.** 3.3.0 through 3.3.2 wrote a
