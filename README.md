@@ -181,6 +181,85 @@ Upgrading from 2.1 or earlier imports your old per-language voices into Orca voi
 once, skipping any language that already has a set and skipping the default language. If
 you would rather start fresh, delete the sets in Orca Preferences and build them again.
 
+### Switching language quickly
+
+Changing the synthesis voice makes the speech engine reload a language. On voxin
+that costs about **150 ms every single switch**, which is the biggest downgrade
+Polyglot has: a sentence that changes language three times loses nearly half a
+second to dead air.
+
+It does not have to. Measured by synthesising to a memory buffer, so no audio is
+involved:
+
+1. synthesise a sentence, no voice change — 1.1 ms
+2. change the language on that engine, then synthesise — 114.7 ms
+3. two engines, one per language, alternating — 1.1 ms
+
+The cost is not synthesis and it is not Speech Dispatcher. It is *one engine
+instance being asked to become a different language*. An instance that never
+changes language is instant.
+
+Speech Dispatcher is already the multiplexer that fixes this. Every `AddModule`
+line starts a separate module process with its own engine, and they all stay
+alive. So rather than asking one module to change language, Polyglot can keep
+**one module per language, each already warm**, and change which one it speaks
+to. This is the same architecture NVDA's Dialingo reaches with its "Language
+table" driver: never change a voice, change which engine you are talking to.
+
+End to end, timed to the moment audio begins:
+
+1. same module, no change — 5.2 ms
+2. changing the synthesis voice, the old way — 135.7 ms
+3. **changing module, each warm on its own voice — 5.3 ms**
+
+Rotating English, German and Russian on a real three-language setup gives a
+median of **5.1 ms** and a worst case of 5.6 ms.
+
+**Choosing it.** Settings -> Speech -> *Switch languages by*:
+
+1. **Voices** — the default. Works on any install with no configuration, and
+   costs the 150 ms.
+2. **Output modules** — the fast path. Needs one `AddModule` line per language
+   in `speechd.conf`, which a stock install does not have.
+
+Because those lines cannot be assumed, **Voices stays the default** and an
+unrecognised setting falls back to it. If you pick Output modules before the
+modules exist, Polyglot says so in its log and keeps switching voices, so
+nothing breaks — you just do not get the speed yet. A partial setup is fine
+too: languages that have a module take the fast path and the rest switch
+voices, so you can add them one at a time.
+
+**Setting it up.** Tick your languages first, then press *Set Up Output
+Modules...* on the Speech page. It shows which modules exist and which it would
+add, and nothing is written until you press Apply. Apply then:
+
+1. copies `speechd.conf` to a dated backup beside itself,
+2. writes one module settings file per language,
+3. adds its `AddModule` lines, fenced by comment markers so you can delete them
+   by hand later.
+
+Speech Dispatcher has to restart before it notices. *Restart Speech Now* does
+that and reconnects Orca; if speech does not come back, `systemctl --user
+restart orca` recovers it.
+
+**One thing it has to get right.** Naming any module explicitly turns Speech
+Dispatcher's automatic discovery *off*. A block containing only per-language
+lines was measured offering exactly those lines — plain `voxin` and `espeak-ng`
+had vanished. On a machine whose Orca is set to `voxin`, that is the user's
+speech gone. So the generated block re-declares every module that was already
+there, first and unchanged. Where an existing module is configured unusually and
+cannot be rewritten safely, Apply refuses and changes nothing rather than
+guessing.
+
+**What it costs.** One module process per language, a few MB each when idle.
+They start once and stay, so their audio streams are persistent rather than
+churned — which matters on a Bluetooth sink, where repeatedly opening streams is
+the thing to avoid. The first utterance on each module is what makes its engine
+load a language (about 200 ms; selecting the module is not enough), so Polyglot
+warms them at startup by speaking two spaces to each — silent, measured at zero
+samples against 18,593 for real text. Two spaces rather than one because Orca
+sends a single character down a path that announces it as the word "space".
+
 ### Detection modes
 
 Polyglot has four detection modes:

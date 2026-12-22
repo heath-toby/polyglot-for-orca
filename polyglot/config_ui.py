@@ -1190,6 +1190,21 @@ class PolyglotSettingsWindow(Gtk.Window):
         self._unicode_combo.set_active_id(self._config.unicode_verbosity)
         listbox.add_row_with_widget(row, self._unicode_combo)
 
+        row, self._switch_mode_combo, _ = _create_combo_row(
+            "Switch _languages by:",
+            atk_name="Switch languages by",
+            atk_desc="Voices changes the synthesis voice, which works "
+                     "everywhere but makes the engine reload a language, "
+                     "about 150 milliseconds a switch. Output modules keeps "
+                     "one module warm per language and switches in about 5 "
+                     "milliseconds, but needs extra lines in your Speech "
+                     "Dispatcher configuration, which the button below writes")
+        self._switch_mode_combo.append("voices", "Voices (works everywhere)")
+        self._switch_mode_combo.append("modules", "Output modules (much faster)")
+        self._switch_mode_combo.set_active_id(
+            self._config.speech_switch_mode or "voices")
+        listbox.add_row_with_widget(row, self._switch_mode_combo)
+
         row, self._emoticon_switch, _ = _create_switch_row(
             "Speak text _emoticons",
             self._config.speak_emoticons,
@@ -1214,6 +1229,19 @@ class PolyglotSettingsWindow(Gtk.Window):
                 "Open an editor to customise how symbols and special "
                 "characters are pronounced in brief and verbose modes")
         page.pack_start(char_btn, False, False, 0)
+
+        modules_btn = Gtk.Button(label="Set Up Output Modules...")
+        modules_btn.set_halign(Gtk.Align.START)
+        modules_btn.set_margin_top(6)
+        modules_btn.connect("clicked", self._on_setup_output_modules)
+        atk_mod = modules_btn.get_accessible()
+        if atk_mod:
+            atk_mod.set_name("Set up output modules")
+            atk_mod.set_description(
+                "Check which per-language speech modules exist and offer to "
+                "add the missing ones to your Speech Dispatcher "
+                "configuration, so language switching becomes much faster")
+        page.pack_start(modules_btn, False, False, 0)
 
         dict_btn = Gtk.Button(label="Edit Speech Dictionary...")
         dict_btn.set_halign(Gtk.Align.START)
@@ -1564,6 +1592,27 @@ class PolyglotSettingsWindow(Gtk.Window):
             combo.set_sensitive(check.get_active())
         self._update_default_combo()
 
+    def _on_setup_output_modules(self, _button):
+        """Offer to write the per-language output modules into speechd.conf.
+
+        Reads the languages ticked in *this dialog* rather than the saved
+        configuration: someone who has just added Russian and pressed this
+        button means the setup to include Russian, and making them save and
+        reopen first would be a poor way to say so.
+        """
+        from . import speech_modules
+
+        languages = [code for code, check in self._lang_checks.items()
+                     if check.get_active()]
+        dialog = OutputModulesDialog(self, languages)
+        dialog.show_all()
+        dialog.run()
+        dialog.destroy()
+        # Having set the modules up, the mode almost certainly wants to be
+        # the fast one -- but say so rather than deciding silently.
+        if dialog.applied:
+            self._switch_mode_combo.set_active_id(speech_modules.MODE_MODULES)
+
     def _on_edit_speech_dictionary(self, _button):
         dialog = SpeechDictionaryDialog(self, self._config.enabled_languages)
         dialog.show_all()
@@ -1620,6 +1669,8 @@ class PolyglotSettingsWindow(Gtk.Window):
         self._config.speak_emojis = self._emoji_switch.get_active()
         self._config.unicode_verbosity = self._unicode_combo.get_active_id() or "brief"
         self._config.speak_emoticons = self._emoticon_switch.get_active()
+        self._config.speech_switch_mode = (
+            self._switch_mode_combo.get_active_id() or "voices")
 
         # Detection
         self._config.switch_confidence = self._confidence_spin.get_value()
@@ -1680,3 +1731,190 @@ def show_settings_dialog(config, on_save=None):
     window = PolyglotSettingsWindow(config, on_save)
     window.show_all()
     return window
+
+
+class OutputModulesDialog(Gtk.Dialog):
+    """Shows what routing by output module needs, and writes it on request.
+
+    Two steps on purpose. Writing configuration files is quiet and
+    reversible, so Apply does it. Restarting someone's speech is neither,
+    so that is a separate button the user presses knowingly, with the
+    recovery instruction on screen before they press it.
+    """
+
+    def __init__(self, parent, languages=()):
+        super().__init__(title="Set Up Output Modules", transient_for=parent,
+                         modal=True)
+        _suspend_events()
+        self.applied = False
+        self._languages = list(languages)
+        self._plan = None
+        self.set_default_size(560, -1)
+
+        box = self.get_content_area()
+        box.set_border_width(18)
+        box.set_spacing(10)
+
+        intro = Gtk.Label()
+        intro.set_line_wrap(True)
+        intro.set_xalign(0.0)
+        intro.set_text(
+            "Switching language by changing the synthesis voice makes the "
+            "speech engine reload a language, which costs about 150 "
+            "milliseconds every time. Keeping one speech module warm per "
+            "language instead brings that down to about 5 milliseconds.\n\n"
+            "This needs one extra line per language in your Speech "
+            "Dispatcher configuration. Polyglot can write them for you. "
+            "Your current configuration is copied to a dated backup first, "
+            "and the lines it adds are fenced by comment markers so you can "
+            "remove them by hand later."
+        )
+        box.pack_start(intro, False, False, 0)
+
+        self._status = Gtk.Label()
+        self._status.set_line_wrap(True)
+        self._status.set_xalign(0.0)
+        self._status.set_selectable(True)
+        box.pack_start(self._status, False, False, 0)
+
+        # Plain buttons, deliberately not dialog responses: Gtk.Dialog.run()
+        # returns on any response, so an Apply response would close the
+        # dialog before the user could press Restart. Only Close ends it.
+        buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        buttons.set_halign(Gtk.Align.START)
+        self._apply_button = Gtk.Button(label="_Apply", use_underline=True)
+        self._apply_button.connect("clicked", lambda _b: self._apply())
+        self._restart_button = Gtk.Button(label="_Restart Speech Now",
+                                          use_underline=True)
+        self._restart_button.connect("clicked", lambda _b: self._restart())
+        buttons.pack_start(self._apply_button, False, False, 0)
+        buttons.pack_start(self._restart_button, False, False, 0)
+        box.pack_start(buttons, False, False, 0)
+        self.add_button("_Close", Gtk.ResponseType.CLOSE)
+        self._restart_button.set_sensitive(False)
+
+        for button, name, desc in (
+            (self._apply_button, "Apply",
+             "Write the per-language module lines into your Speech "
+             "Dispatcher configuration, keeping a backup of the old one"),
+            (self._restart_button, "Restart speech now",
+             "Restart Speech Dispatcher so the new modules load. Speech "
+             "stops for a moment. If it does not come back, restarting Orca "
+             "recovers it"),
+        ):
+            atk = button.get_accessible()
+            if atk:
+                atk.set_name(name)
+                atk.set_description(desc)
+
+        self.connect("response", self._on_response)
+        self._refresh()
+
+    def _refresh(self):
+        """Describe the current state. Reads only; changes nothing."""
+        from . import speech_interceptor
+
+        config = type("_Langs", (), {"enabled_languages": self._languages})()
+        try:
+            self._plan = speech_interceptor.current_plan(config)
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            self._status.set_text(f"Could not ask Speech Dispatcher: {error}")
+            self._apply_button.set_sensitive(False)
+            return
+
+        if not self._plan.base:
+            self._status.set_text(
+                "No speech output module is active, so there is nothing to "
+                "set up. This usually means Orca is not using Speech "
+                "Dispatcher.")
+            self._apply_button.set_sensitive(False)
+            return
+        if not self._plan.languages:
+            self._status.set_text(
+                "No languages are enabled yet. Tick the languages you want "
+                "on the Languages page first, then come back.")
+            self._apply_button.set_sensitive(False)
+            return
+
+        lines = [f"Speech engine in use: {self._plan.base}", ""]
+        lines.extend(self._plan.describe())
+        if self._plan.ready:
+            lines += ["", "Every language already has its module. There is "
+                          "nothing to add."]
+            self._apply_button.set_sensitive(False)
+        else:
+            lines += ["", f"Apply will add {len(self._plan.missing)} module(s) "
+                          "and restart is needed before they can be used."]
+            self._apply_button.set_sensitive(True)
+        self._status.set_text("\n".join(lines))
+
+    def _on_response(self, _dialog, _response_id):
+        """Every exit path resumes Orca's events.
+
+        Apply and Restart are plain buttons, so the only responses that
+        reach here are Close, Escape and the window manager's close -- all
+        of which end the dialog, and all of which must put the AT-SPI
+        listeners back or Orca stops hearing about focus changes.
+        """
+        GLib.timeout_add(500, _resume_events)
+
+    def _apply(self):
+        from . import speech_modules
+
+        if self._plan is None:
+            return
+        result = speech_modules.apply_configuration(
+            self._plan, speech_modules.module_binary_for(self._plan.base))
+        lines = result.describe()
+        if result.ok:
+            self.applied = True
+            self._apply_button.set_sensitive(False)
+            self._restart_button.set_sensitive(True)
+            lines += ["", "Speech Dispatcher has not noticed these yet. Press "
+                          "Restart Speech Now, or restart Orca when "
+                          "convenient. If speech does not return, run: "
+                          "systemctl --user restart orca"]
+        self._status.set_text("\n".join(lines))
+
+    def _restart(self):
+        """Restart Speech Dispatcher and reconnect Orca's client.
+
+        Orca's own ``reset`` closes the client and re-initialises it, which
+        autospawns a fresh Speech Dispatcher reading the new configuration.
+        Killing it first is what makes the respawn pick up the new file.
+        """
+        import subprocess
+
+        from . import speech_interceptor
+
+        try:
+            subprocess.run(["pkill", "-u", str(os.getuid()),
+                            "-x", "speech-dispatcher"],
+                           check=False, timeout=10)
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            self._status.set_text(
+                f"Could not stop Speech Dispatcher: {error}\n"
+                "Restart Orca instead: systemctl --user restart orca")
+            return
+
+        server = speech_interceptor._speech_server()
+        if server is None:
+            self._status.set_text(
+                "Speech Dispatcher was stopped, but Orca's speech server "
+                "could not be reached to reconnect. Restart Orca: "
+                "systemctl --user restart orca")
+            return
+        try:
+            server.reset()
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            self._status.set_text(
+                f"Reconnecting failed: {error}\n"
+                "Restart Orca: systemctl --user restart orca")
+            return
+
+        self._restart_button.set_sensitive(False)
+        self._refresh()
+        self._status.set_text(
+            self._status.get_text()
+            + "\n\nSpeech Dispatcher restarted and Orca reconnected. "
+              "Reload Polyglot, or restart Orca, to start using the modules.")

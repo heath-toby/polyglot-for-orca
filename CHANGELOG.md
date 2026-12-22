@@ -1,5 +1,62 @@
 # Changelog
 
+## 3.3.0
+
+**Language switching can now be about 26 times faster.** Changing the synthesis
+voice makes the speech engine reload a language -- about 150 ms a switch on
+voxin. Measured at the engine, synthesising to a memory buffer: a sentence costs
+1.1 ms with no voice change and 114.7 ms with one, while two engines held one per
+language alternate at 1.1 ms. The cost is one instance being asked to become a
+different language, and an instance that never changes language is instant.
+
+Speech Dispatcher is already the multiplexer for this: every `AddModule` line
+starts its own module process, and they all stay alive. Polyglot can now keep one
+module per language, each warm on its own voice, and switch which one it speaks
+to. End to end, timed to the moment audio begins: 135.7 ms changing the voice,
+**5.3 ms changing the module**. Rotating English, German and Russian gives a
+median of 5.1 ms.
+
+New setting, Speech -> *Switch languages by*:
+
+1. **Voices** -- the default. Works anywhere, needs no configuration.
+2. **Output modules** -- the fast path, needing `AddModule` lines a stock
+   install does not have.
+
+Voices stays the default because those lines cannot be assumed, and an
+unrecognised value falls back to it. Choosing Output modules before the modules
+exist logs the fact and keeps switching voices rather than breaking; a partial
+setup routes the languages it can and switches voices for the rest.
+
+*Set Up Output Modules...* on the Speech page writes the configuration: a dated
+backup first, then one module settings file per language, then `AddModule` lines
+fenced by comment markers. Nothing is written until Apply is pressed, and
+restarting speech is a separate button again.
+
+**The trap this had to avoid.** Naming any module explicitly turns Speech
+Dispatcher's automatic discovery off. A configuration holding only per-language
+lines was measured offering exactly those -- plain `voxin` and `espeak-ng` had
+disappeared, which on a machine whose Orca is set to `voxin` is the user's speech
+gone. The generated block therefore re-declares every pre-existing module first
+and unchanged, and Apply refuses outright where one is configured unusually
+enough that rewriting its line would be a guess.
+
+Smaller things found by measuring rather than assuming:
+
+- Selecting a module does not warm it. The first *utterance* is what loads the
+  language (199 ms, against 5 ms once hot), so the modules are warmed at startup.
+- The warm-up string is two spaces. It synthesises to zero samples where "Hello
+  there" gives 18,593, so it is silent; and it must be two, because Orca sends a
+  single character down a path that announces it as the word "space".
+- Two modules cannot share one settings file. Three `AddModule` lines pointing at
+  one `voxin.conf` loaded exactly one module, so each language gets its own copy.
+- Disabling Polyglot now restores the output module. Unpatching cannot undo it,
+  because it is a setting Orca was asked to change rather than a patch, and
+  disabling mid-German would otherwise leave every language in the German module.
+
+`tests-speech-modules.py` adds 100 rows. The first one written caught a real bug
+on its first run: `espeak-ng` reduced to `espeak`, because "ng" is itself a valid
+language code (Ndonga).
+
 ## 3.2.2
 
 **The braille context window never worked.** 3.1.0 added "decide a short

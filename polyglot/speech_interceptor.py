@@ -1144,6 +1144,22 @@ def install(config=None):
 
     _rebuild_configured_languages()
     _install_mixed_braille()
+
+    # The fast language-switch path, if the user has asked for it and the
+    # modules exist. Failing to install it is not an error: it falls back
+    # to switching voices, which is what every other install does.
+    from . import speech_modules
+    if _config.speech_switch_mode == speech_modules.MODE_MODULES:
+        if _install_module_routing():
+            # Warming speaks silence to each module, which must not happen
+            # on the install path: Orca is still starting up and the queue
+            # belongs to its own first announcement.
+            try:
+                from gi.repository import GLib
+                GLib.idle_add(_warm_modules_once)
+            except Exception:  # pylint: disable=broad-exception-caught
+                pass
+
     _installed = True
 
     lang_count = len(_config.enabled_languages)
@@ -3317,6 +3333,15 @@ def _apply_patches():
 
 # --- Keybinding registration ---
 
+def _warm_modules_once():
+    """GLib idle callback: warm the modules, then never run again."""
+    try:
+        warm_modules()
+    except Exception as error:  # pylint: disable=broad-exception-caught
+        _debug(f"_warm_modules_once: {error}")
+    return False  # one shot -- returning True would re-arm the idle source
+
+
 def uninstall():
     """Remove every monkey-patch and reset module state.
 
@@ -3350,15 +3375,22 @@ def uninstall():
 def _restore_orca_state():
     """Undo the things Polyglot changed that are not monkey-patches.
 
-    Removing the patches stops Polyglot acting, but three pieces of state
+    Removing the patches stops Polyglot acting, but four pieces of state
     it has already written would otherwise survive it: Orca's locale for
-    role and symbol names, the liblouis contraction table, and the BRLTTY
-    text table. Left behind, disabling Polyglot would leave Orca saying
-    "Schaltflache" and rendering German braille with nothing running to
-    explain it. The brlapi connection is closed for the same reason -- a
-    disabled extension should not be holding one open.
+    role and symbol names, the liblouis contraction table, the BRLTTY text
+    table, and the speech output module. Left behind, disabling Polyglot
+    would leave Orca saying "Schaltflache" and rendering German braille
+    with nothing running to explain it. The brlapi connection is closed for
+    the same reason -- a disabled extension should not be holding one open.
+
+    The output module matters most of the four: unpatching cannot undo it,
+    because it is not a patch but a setting Polyglot asked Orca to change.
+    Disabling Polyglot while German was being read would otherwise leave
+    every language afterwards coming out of the German module.
     """
     global _brltty_queue, _brltty_thread
+
+    _restore_output_module()
 
     if _current_names_locale is not None:
         try:
@@ -3516,3 +3548,195 @@ def reload_config():
     _current_language = _config.default_language
     _detector.current_language = _current_language
     _rebuild_configured_languages()
+
+
+# --- Routing by output module --------------------------------------------
+#
+# The fast path for language switching. See polyglot/speech_modules.py for
+# the measurements; the short version is that changing the synthesis voice
+# on one module makes the engine reload a language (~150 ms on voxin),
+# while routing to a module already warm on that language costs ~5 ms.
+#
+# The hook is Orca's own ``SpeechServer.set_voice_family``, because that is
+# the single point where a language run's voice is applied, whichever path
+# produced the ACSS. Switching the module first and then letting the
+# original run is deliberate: the voice it goes on to set is the one that
+# module is already using, so it costs nothing, and the original keeps
+# doing everything else it does.
+
+_router = None
+
+
+def _speech_server():
+    """Orca's active speech server, or None. Never raises."""
+    try:
+        from orca import speech_manager
+        return speech_manager.get_manager().get_server()
+    except Exception as error:  # pylint: disable=broad-exception-caught
+        _debug(f"_speech_server: unavailable ({type(error).__name__}: {error})")
+        return None
+
+
+def current_plan(config=None):
+    """What routing by module needs right now. Reads only; changes nothing."""
+    from . import speech_modules
+
+    cfg = config or _config
+    server = _speech_server()
+    if server is None:
+        return speech_modules.plan(cfg.enabled_languages, "", ())
+    try:
+        available = server.list_output_modules()
+        current = server.get_output_module()
+    except Exception as error:  # pylint: disable=broad-exception-caught
+        _debug(f"current_plan: cannot query modules ({error})")
+        return speech_modules.plan(cfg.enabled_languages, "", ())
+    return speech_modules.plan(cfg.enabled_languages, current, available)
+
+
+def _install_module_routing():
+    """Patch set_voice_family to route by module. Returns True if it took."""
+    global _router
+    from . import speech_modules
+
+    server = _speech_server()
+    if server is None:
+        log.warning("Polyglot: no speech server, staying on voice switching")
+        return False
+
+    plan_obj = current_plan()
+    if not plan_obj.usable:
+        # Not an error: the user has chosen the mode but not yet applied the
+        # configuration. Voice switching keeps working in the meantime, so
+        # the only thing missing is the speed.
+        log.info(
+            "Polyglot: no per-language output modules yet, "
+            "staying on voice switching until they are set up"
+        )
+        return False
+
+    if plan_obj.missing:
+        log.info(
+            "Polyglot: routing by module for "
+            + ", ".join(sorted(plan_obj.present))
+            + "; still switching voices for "
+            + ", ".join(sorted(plan_obj.missing))
+        )
+
+    try:
+        original_module = server.get_output_module()
+    except Exception:  # pylint: disable=broad-exception-caught
+        original_module = ""
+
+    _router = speech_modules.Router(plan_obj.present, original_module)
+    original_set_voice_family = server.set_voice_family
+
+    def _patched_set_voice_family(family):
+        # Guard everything: this sits on the path of every line Orca reads,
+        # so a fault here is silence, not a wrong voice.
+        try:
+            if _router is not None and family:
+                from orca.speechserver import VoiceFamily
+
+                lang = family.get(VoiceFamily.LANG, "") or ""
+                dialect = family.get(VoiceFamily.DIALECT, "") or ""
+                code = f"{lang}-{dialect}" if (lang and dialect) else (lang or dialect)
+                target = _router.needs_switch(code)
+                if target is not None:
+                    server.set_output_module(target)
+                    _router.note_switched(target)
+                    _debug(f"routed {code!r} to output module {target}")
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            _debug(f"_patched_set_voice_family: routing failed ({error})")
+        return original_set_voice_family(family)
+
+    _patch(server, "set_voice_family", _patched_set_voice_family)
+    log.info(
+        f"Polyglot: routing languages by output module "
+        f"({len(plan_obj.present)} of {len(plan_obj.languages)} languages)"
+    )
+    return True
+
+
+#: What is spoken to a module to make its engine load a language.
+#:
+#: Two spaces, and both details matter.
+#:
+#: *Silent*: at the engine, "  " synthesises to zero samples where "Hello
+#: there" gives 18,593 -- so warming makes no sound at all.
+#:
+#: *Two, not one*: Orca's ``speak`` sends a single character down the
+#: ``char`` path, and a lone space on that path is announced as the word
+#: "space". Anything longer takes the string path and stays quiet.
+#:
+#: And it has to be spoken rather than merely selected: setting the module
+#: and voice without speaking leaves the first real utterance at 199 ms,
+#: while speaking this first brings it down to 5 ms.
+WARM_UP_TEXT = "  "
+
+
+def warm_modules():
+    """Speak silence to every module once, so no reader pays the first load.
+
+    The first *utterance* on a module is what makes its engine load a
+    language -- about 200 ms, and selecting the module does not trigger it.
+    Doing that at start-up moves the cost off the reader's first language
+    switch, where it is heard as a stall.
+
+    Returns the number of modules warmed.
+    """
+    if _router is None:
+        return 0
+    server = _speech_server()
+    if server is None:
+        return 0
+
+    pending = _router.unwarmed()
+    if not pending:
+        return 0
+
+    try:
+        restore_to = server.get_output_module()
+    except Exception:  # pylint: disable=broad-exception-caught
+        restore_to = ""
+
+    warmed = 0
+    for module in pending:
+        try:
+            server.set_output_module(module)
+            _router.note_switched(module)
+            server.speak(WARM_UP_TEXT)
+            warmed += 1
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            _debug(f"warm_modules: {module} failed ({error})")
+
+    # Leave the server where it was found. Warming must not change which
+    # voice the next thing Orca says comes out in.
+    if restore_to:
+        try:
+            server.set_output_module(restore_to)
+            _router.note_switched(restore_to)
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            _debug(f"warm_modules: could not restore {restore_to} ({error})")
+
+    _debug(f"warm_modules: warmed {warmed} module(s)")
+    return warmed
+
+
+def _restore_output_module():
+    """Put the output module back as it was found, on uninstall."""
+    global _router
+    if _router is None:
+        return
+    target = _router.reset_to_original()
+    _router = None
+    if not target:
+        return
+    server = _speech_server()
+    if server is None:
+        return
+    try:
+        server.set_output_module(target)
+        _debug(f"restored output module to {target}")
+    except Exception as error:  # pylint: disable=broad-exception-caught
+        _debug(f"_restore_output_module: failed ({error})")

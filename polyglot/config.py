@@ -101,6 +101,13 @@ _DEFAULTS = {
     # Word lists are frequency-ordered, so this caps them at the N most
     # common words. 0 reads the whole list.
     "dictionary_max_words": 30000,
+    # How a language run gets its voice. "voices" sets the synthesis voice
+    # on one output module and works on a stock install; "modules" routes
+    # to a per-language module that is already warm, which costs about 5 ms
+    # a switch instead of 150, but needs AddModule lines a stock install
+    # does not have. See polyglot/speech_modules.py. "voices" is the
+    # default because it is the one that cannot be unconfigured.
+    "speech_switch_mode": "voices",
 }
 
 # --- Extension settings backend -------------------------------------------
@@ -136,6 +143,7 @@ _TOP_LEVEL_KEYS = (
     ("dictionary_min_words", "dictionary-min-words", "int"),
     ("dictionary_min_share", "dictionary-min-share", "float"),
     ("dictionary_max_words", "dictionary-max-words", "int"),
+    ("speech_switch_mode", "speech-switch-mode", "str"),
 )
 
 # per-language dict key -> (store key suffix, kind)
@@ -175,6 +183,10 @@ _IS_CONFIGURED_KEY = "is-configured"
 _VOICE_SETS_IMPORTED_KEY = "voice-sets-imported"
 
 _VALID_DETECTION_MODES = ("off", "markup_only", "markup_text", "always")
+
+# Kept beside the detection modes for the same reason: the store is just a
+# string, so an old or hand-edited value has to be rejected on read.
+_VALID_SWITCH_MODES = ("voices", "modules")
 
 # Kept here rather than imported from language_detector so that reading the
 # config never drags the detector -- and through it Lingua -- into memory.
@@ -433,6 +445,7 @@ class Config:
         self.dictionary_min_words = _DEFAULTS["dictionary_min_words"]
         self.dictionary_min_share = _DEFAULTS["dictionary_min_share"]
         self.dictionary_max_words = _DEFAULTS["dictionary_max_words"]
+        self.speech_switch_mode = _DEFAULTS["speech_switch_mode"]
         # See _load_extension_settings; stays empty for a bare Config.
         self._known_languages = set()
 
@@ -491,6 +504,15 @@ class Config:
         if self.detection_mode not in _VALID_DETECTION_MODES:
             log.warning(f"Polyglot: ignoring invalid detection mode {self.detection_mode!r}")
             self.detection_mode = _DEFAULTS["detection_mode"]
+
+        # An unknown mode must fall back to "voices", never to "modules":
+        # routing by module depends on AddModule lines that may not exist,
+        # and a typo in the store should not leave a reader with a speech
+        # path that cannot work.
+        if self.speech_switch_mode not in _VALID_SWITCH_MODES:
+            log.warning(
+                f"Polyglot: ignoring invalid switch mode {self.speech_switch_mode!r}")
+            self.speech_switch_mode = _DEFAULTS["speech_switch_mode"]
 
         self.detection_order = normalize_detection_order(self.detection_order)
 
